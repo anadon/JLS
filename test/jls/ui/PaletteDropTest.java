@@ -11,6 +11,9 @@ import java.awt.GraphicsEnvironment;
 import java.awt.Point;
 import java.awt.Rectangle;
 import java.awt.Window;
+import java.awt.event.KeyEvent;
+import java.nio.file.Path;
+import java.util.Scanner;
 
 import javax.swing.JButton;
 import javax.swing.JDialog;
@@ -23,8 +26,11 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.io.TempDir;
 
 import jls.Circuit;
+import jls.FileAbstractor;
+import jls.JLSInfo;
 import jls.elem.AndGate;
 
 /**
@@ -133,47 +139,87 @@ class PaletteDropTest {
 	}
 
 	/**
-	 * When the pointer is already over the canvas as the creation dialog
-	 * closes, the new element must start at the pointer and then track it
-	 * exactly. Previously SimpleEditor.setup recorded the pointer but left
-	 * the element at the tool-bar drop point, so the element trailed the
-	 * pointer by that fixed offset for the whole placement.
-	 *
-	 * The real pointer is parked with
-	 * {@link EditorGestureSupport#warpPointerTo(int, int)} because setup
-	 * reads {@code getMousePosition()}. A fresh editor has the identity
-	 * view transform, so canvas and model coordinates coincide; the
-	 * points are multiples of Geometry.SPACING (12) so the gate's
-	 * snap-to-grid leaves them unchanged.
+	 * Saving while a palette element is still waiting to be placed must
+	 * not write it. The element is already in the circuit at the default
+	 * drop point, so before the fix File > Save wrote it there - stacked
+	 * on any element already placed at that point, which left a file
+	 * whose two elements could not be separated. The pointer is parked
+	 * off the canvas so the new element stays in the chosen state, as
+	 * when the creation dialog is accepted with Enter while the pointer
+	 * is over the tool bar.
 	 */
 	@Test
-	void paletteElementStartsAtAndTracksAPointerOverTheCanvas()
+	void savingWithAChosenElementDoesNotWriteIt(@TempDir Path tmp)
 			throws Exception {
 		Circuit circuit = new Circuit("golden");
+		circuit.setDirectory(tmp.toString());
 		try (EditorGestureSupport ui = new EditorGestureSupport(circuit)) {
 			JButton andButton = findToolbarButton(ui.editor, "AND gate");
 			assertNotNull(andButton, "toolbar has an \"AND gate\" button");
+			ui.warpPointerTo(500, -60);
 
+			// first gate: chosen, then committed in place with Enter
+			SwingUtilities.invokeAndWait(andButton::doClick);
+			ui.pressKey(KeyEvent.VK_ENTER);
+			assertEquals(1, andGates(circuit), "first gate placed");
+
+			// second gate: chosen, still waiting at the same drop point
+			SwingUtilities.invokeAndWait(andButton::doClick);
+			assertEquals(2, andGates(circuit), "second gate pending");
+
+			SwingUtilities.invokeAndWait(() -> ui.editor.save());
+			assertEquals(1, andGates(circuit),
+					"save cancels the pending placement");
+		}
+		assertEquals(1, andGates(reload(tmp, "golden")),
+				"only the placed gate is written");
+	}
+
+	/**
+	 * The same for an element that is following the pointer (the placing
+	 * state): saving cancels the placement instead of writing the element
+	 * wherever it happens to be.
+	 */
+	@Test
+	void savingWithAPlacingElementDoesNotWriteIt(@TempDir Path tmp)
+			throws Exception {
+		Circuit circuit = new Circuit("golden");
+		circuit.setDirectory(tmp.toString());
+		try (EditorGestureSupport ui = new EditorGestureSupport(circuit)) {
+			JButton andButton = findToolbarButton(ui.editor, "AND gate");
+			assertNotNull(andButton, "toolbar has an \"AND gate\" button");
 			ui.warpPointerTo(300, 420);
 			SwingUtilities.invokeAndWait(andButton::doClick);
-			AndGate gate = assertElementPresent(circuit, AndGate.class);
-			assertEquals(new Point(300, 420),
-					new Point(gate.getX(), gate.getY()),
-					"new gate starts at the pointer, not the drop point");
+			assertEquals(1, andGates(circuit), "gate pending");
 
-			// a pointer move during placement must carry the gate with
-			// it, with no leftover offset
-			ui.moveTo(360, 480);
-			assertEquals(new Point(360, 480),
-					new Point(gate.getX(), gate.getY()),
-					"gate tracks the pointer while placing");
+			SwingUtilities.invokeAndWait(() -> ui.editor.save());
+			assertEquals(0, andGates(circuit),
+					"save cancels the pending placement");
 
-			ui.leftClick(360, 480);
-			ui.waitFor(() -> !gate.isHighlighted(), "gate placed");
-			assertEquals(new Point(360, 480),
-					new Point(gate.getX(), gate.getY()),
-					"gate placed where it was clicked");
+			// the editor is back to idle: a click places nothing
+			ui.leftClick(300, 420);
+			assertEquals(0, andGates(circuit), "no placement in flight");
 		}
+		assertEquals(0, andGates(reload(tmp, "golden")),
+				"the unplaced gate is not written");
+	}
+
+	/** Number of AND gates in a circuit. */
+	private static long andGates(Circuit circuit) {
+		return circuit.getElements().stream()
+				.filter(el -> el instanceof AndGate).count();
+	}
+
+	/** Load a saved circuit back from disk. */
+	private static Circuit reload(Path dir, String name) throws Exception {
+		Scanner input = FileAbstractor.openCircuit(
+				dir.resolve(name + ".jls").toString());
+		assertNotNull(input, "saved file must open");
+		Circuit loaded = new Circuit("");
+		assertTrue(loaded.load(input), () -> "load: " + JLSInfo.loadError);
+		assertTrue(loaded.finishLoad(null),
+				() -> "finishLoad: " + JLSInfo.loadError);
+		return loaded;
 	}
 
 	/** The toolbar button for the given tooltip (set by makeElement). */

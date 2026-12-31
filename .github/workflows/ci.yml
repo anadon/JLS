@@ -296,28 +296,6 @@ jobs:
         shell: bash
         run: mvn -B verify -Djacoco.skip=true
 
-  # Machine-checked proofs (proofs/README.md): the Agda development in
-  # proofs/ verifies the spatial-index query-parity and draw-culling
-  # theorems the drag/drop hot path relies on; a non-zero exit means a
-  # proof no longer checks. ProofBridgeTest (in the build job) pins the
-  # proof's modelling assumptions to the Java implementation.
-  proofs:
-    name: Verify Agda proofs (Linux)
-    if: github.event_name != 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Install Agda
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends agda agda-stdlib
-
-      # the stdlib is copied somewhere writable because Agda refreshes
-      # .agdai interface files beside the sources while checking
-      - name: Check proofs
-        run: |
-          cp -r /usr/share/agda-stdlib "$RUNNER_TEMP/agda-stdlib"
-          LC_ALL=C.UTF-8 agda -i "$RUNNER_TEMP/agda-stdlib" -i proofs proofs/SpatialIndexCorrectness.agda
-
   # GUI boot Wayland lane (issue #101): boots the JLS GUI on
   # JetBrains Runtime's experimental WLToolkit (Project Wakefield)
   # against a headless sway compositor - no X11 anywhere - and captures

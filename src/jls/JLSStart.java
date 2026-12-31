@@ -104,6 +104,12 @@ public class JLSStart extends JFrame implements ChangeListener {
 	private static @Nullable String startFile = null;
 	/** Image export output file name (-i flag operand), or null to derive it from the circuit name. */
 	private static @Nullable String imageFile = null;
+	/** The -circuit patterns (dotted paths, globs or "." for the top level), in the order given; empty to export the top level. */
+	private static final List<String> imageCircuits = new ArrayList<>();
+	/** True if -list-subcircuits asked for the subcircuit tree to be printed. */
+	private static boolean listSubcircuits = false;
+	/** The -list-subcircuits pattern (see SubcircuitSelector), or null to list all. */
+	private static @Nullable String listGlob = null;
 	/** VCD waveform output file name (-vcd flag), or null if none given. */
 	private static @Nullable String vcdFile = null;
 	/** HDL export output file name (-export flag), or null if none given. */
@@ -155,6 +161,28 @@ public class JLSStart extends JFrame implements ChangeListener {
 
 		// save exception handler reference
 		exHandler = exh;
+
+		// -list-subcircuits: print the subcircuit tree and stop
+		if (listSubcircuits) {
+			System.setProperty("java.awt.headless", "true");
+			if (startFile == null) {
+				System.err.println("jls: error: -list-subcircuits requires a circuit file");
+				System.exit(1);
+				return;
+			}
+			final Circuit circ = loadCircuitHeadless(startFile);
+			final String glob = listGlob;
+			final SubcircuitSelector selector = glob == null ? null
+					: SubcircuitSelector.of(List.of(glob));
+			for (String line : subcircuitTree(circ, selector)) {
+				System.out.println(line);
+			}
+			if (selector != null && !selector.unmatched(circ).isEmpty()) {
+				System.err.println("jls: warning: no subcircuit matches "
+						+ glob);
+			}
+			return;
+		}
 
 		// if print of circuit wanted, and there is a circuit specified, then print it
 		if (printCircuit && startFile != null) {
@@ -347,12 +375,49 @@ public class JLSStart extends JFrame implements ChangeListener {
 						+ " is not a valid circuit file: " + JLSInfo.loadError);
 				System.exit(1);
 			}
+			// -circuit: draw the selected levels instead of the top level;
+			// one selected level is drawn alone, several are stacked
+			// under captions in tree order
+			List<SubcircuitSelector.Selected> drawn =
+					List.of(new SubcircuitSelector.Selected("", circ));
+			if (!imageCircuits.isEmpty()) {
+				final SubcircuitSelector selector =
+						SubcircuitSelector.of(imageCircuits);
+				drawn = selector.select(circ);
+				final List<String> missed = selector.unmatched(circ);
+				final String level = drawn.isEmpty() ? "error" : "warning";
+				for (String pattern : missed) {
+					System.err.println("jls: " + level + ": "
+							+ noMatchMessage(startFile, circ, pattern));
+				}
+				if (drawn.isEmpty()) {
+					System.exit(1);
+					return;
+				}
+			}
+
 			// export to the caller-chosen path, or PNG named after the
-			// circuit by default; the format follows the file extension
-			// (issue #71)
-			String outFile = (imageFile != null) ? imageFile : name + ".png";
+			// circuit (and the subcircuit, when just one is drawn) by
+			// default; the format follows the file extension (issue #71)
+			final String outFile = (imageFile != null) ? imageFile
+					: name + defaultImageSuffix(drawn) + ".png";
 			try {
-				CircuitRenderer.of(circ).exportImage(outFile);
+				if (drawn.size() == 1) {
+					CircuitRenderer.of(drawn.get(0).circuit())
+							.exportImage(outFile);
+				}
+				else {
+					final List<CircuitRenderer.Captioned> items =
+							new ArrayList<>();
+					for (SubcircuitSelector.Selected s : drawn) {
+						items.add(new CircuitRenderer.Captioned(
+								s.path().isEmpty()
+										? circ.getName() + " (top level)"
+										: s.path(),
+								s.circuit()));
+					}
+					CircuitRenderer.exportStack(items, outFile);
+				}
 			} catch (Exception e) {
 				System.err.println("jls: error: can't export image to "
 						+ outFile + ": " + e);
@@ -762,7 +827,13 @@ public class JLSStart extends JFrame implements ChangeListener {
 		new FlagSpec("b", Arity.NONE, null, null,
 				"run in batch (headless) mode"),
 		new FlagSpec("i", Arity.OPTIONAL, "imagefile", "an image file",
-				"export an image of the circuit (default circuit_file.png; use .jpg/.jpeg for JPEG, .svg for SVG)"),
+				"export an image of the top-level circuit and exit (Default name: <circuit>.png. Supported formats: .png, .jpg/.jpeg, and .svg.)"),
+		new FlagSpec("circuit", Arity.REQUIRED, "pattern", "a subcircuit name",
+				"draw the subcircuits matching pattern; repeatable; requires -i"),
+		new FlagSpec("circuits", Arity.REQUIRED, "pattern", "a subcircuit name or pattern",
+				"same as -circuit"),
+		new FlagSpec("list-subcircuits", Arity.OPTIONAL, "pattern", "a glob pattern",
+				"print the subcircuits matching pattern as a tree and exit; default: print the entire tree"),
 		new FlagSpec("s", Arity.REQUIRED, "file", "a startup file",
 				"startup parameter file"),
 		new FlagSpec("t", Arity.REQUIRED, "file", "a test file",
@@ -778,7 +849,7 @@ public class JLSStart extends JFrame implements ChangeListener {
 		new FlagSpec("vcd", Arity.REQUIRED, "file", "a VCD output file",
 				"write watched-signal waveforms to the named VCD file (batch mode)"),
 		new FlagSpec("export", Arity.REQUIRED, "file", "an output file",
-				"export the circuit as Verilog-2005 (.v) or VHDL (.vhd/.vhdl), chosen by the file extension"),
+				"export the circuit as Verilog-2005 (.v) or VHDL (.vhd/.vhdl) (chosen by the file extension)"),
 		new FlagSpec("board", Arity.REQUIRED, "name", "a board name",
 				"with -export and -pins: also write a pin-constraint file (.pcf) for the named FPGA board (supported: "
 						+ Boards.names() + ")"),
@@ -879,14 +950,16 @@ public class JLSStart extends JFrame implements ChangeListener {
 					}
 					break;
 				case OPTIONAL:
-					// only -i is OPTIONAL; a separated operand is only
-					// consumed when it names an image file, so that
-					// "jls -i circuit.jls" still exports to the default
+					// a separated operand is only consumed when it
+					// cannot be the circuit file (optionalOperandFollows),
+					// so that "jls -i circuit.jls" still exports to the
+					// default
 					if (!attached.isEmpty()) {
 						opnd = attached;
 					}
 					else if (pos + 1 < args.length
-							&& isImageFileName(args[pos + 1])) {
+							&& optionalOperandFollows(spec.flag,
+									args[pos + 1])) {
 						opnd = args[pos + 1];
 						pos += 1;
 					}
@@ -915,7 +988,50 @@ public class JLSStart extends JFrame implements ChangeListener {
 		if ((boardName == null) != (pinsFile == null)) {
 			usageError("options -board and -pins must be used together");
 		}
+
+		// -circuit selects what -i draws and means nothing without it
+		if (!imageCircuits.isEmpty() && !JLSInfo.imgexport) {
+			usageError("option -circuit (or -circuits) requires -i");
+		}
+
+		// -list-subcircuits is a one-shot query of its own; combining
+		// it with another mode would leave the order and the meaning
+		// of the output unclear
+		if (listSubcircuits) {
+			final List<String> others = new ArrayList<>();
+			if (JLSInfo.batch) others.add("-b");
+			if (JLSInfo.imgexport) others.add("-i");
+			if (JLSInfo.hdlexport) others.add("-export");
+			if (JLSInfo.textsave) others.add("-savetext");
+			if (printCircuit) others.add(printCircuitTop ? "-v" : "-p");
+			if (!others.isEmpty()) {
+				usageError("option -list-subcircuits cannot be combined with "
+						+ String.join(", ", others));
+			}
+		}
 	} // end of parseCommandLine method
+
+	/**
+	 * Whether the argument after a flag with an optional operand is that
+	 * operand rather than the circuit file (or another flag). -i takes it
+	 * only when it names an image file; -list-subcircuits takes it unless
+	 * it starts with '-' or names a circuit file (ends in .jls or .jls~),
+	 * so "jls -list-subcircuits cpu.jls" lists everything. A pattern
+	 * that starts with '-' must be attached: -list-subcircuits-x.
+	 *
+	 * @param flag The flag name (an OPTIONAL row of the flag table).
+	 * @param next The argument following the flag.
+	 *
+	 * @return true if next is the flag's operand.
+	 */
+	private static boolean optionalOperandFollows(String flag, String next) {
+
+		if (flag.equals("i")) {
+			return isImageFileName(next);
+		}
+		return !next.isEmpty() && next.charAt(0) != '-'
+				&& !next.endsWith(".jls") && !next.endsWith(".jls~");
+	} // end of optionalOperandFollows method
 
 	/**
 	 * Whether this invocation, as parsed, will start the interactive GUI
@@ -929,7 +1045,8 @@ public class JLSStart extends JFrame implements ChangeListener {
 	 */
 	static boolean guiSessionRequested() {
 
-		return !(printCircuit && startFile != null)
+		return !listSubcircuits
+				&& !(printCircuit && startFile != null)
 				&& !JLSInfo.batch && !JLSInfo.imgexport
 				&& !JLSInfo.hdlexport && !JLSInfo.textsave;
 	} // end of guiSessionRequested method
@@ -1041,6 +1158,40 @@ public class JLSStart extends JFrame implements ChangeListener {
 				imageFile = opnd;
 			}
 			break;
+		case "list-subcircuits":
+			listSubcircuits = true;
+			if (opnd != null) {
+				final String problem = SubcircuitSelector.problem(opnd);
+				if (problem != null) {
+					usageError("option -list-subcircuits pattern is not a "
+							+ "valid glob: " + opnd + " (" + problem + ")");
+				}
+				listGlob = opnd;
+			}
+			break;
+		case "circuit":
+		case "circuits": {
+			// a dotted path of subcircuit names (the same form the
+			// startup file uses for elements inside subcircuits), a
+			// glob over such paths, or "." for the top level; repeatable,
+			// and -circuits is a synonym that reads better with globs
+			// (both are Arity.REQUIRED, so opnd cannot be null; the
+			// guard keeps that invariant locally checkable)
+			if (opnd == null) {
+				usageError("option -" + flag + " requires a subcircuit name");
+				return;
+			}
+			final String problem = SubcircuitSelector.problem(opnd);
+			if (problem != null) {
+				usageError("option -" + flag + " requires a subcircuit name, "
+						+ "dotted path of names (letters, digits and "
+						+ "underscores, starting with a letter), glob "
+						+ "pattern, or '.' for the top level: " + opnd
+						+ " (" + problem + ")");
+			}
+			imageCircuits.add(opnd);
+			break;
+		}
 		case "r":
 			printer = opnd;
 			JLSInfo.printTrace = true;
@@ -1201,12 +1352,26 @@ public class JLSStart extends JFrame implements ChangeListener {
 			}
 			text.append(" : ").append(spec.description).append('\n');
 		}
+		text.append("\n");
+		text.append("subcircuit patterns (-circuit, -list-subcircuits):\n");
+		text.append("    adder        a subcircuit named adder, at any depth\n");
+		text.append("    alu.adder    a dotted path, starting from the top level\n");
+		text.append("    .            the top-level circuit itself\n");
+		text.append("    *  ?         any characters / one character within a name\n");
+		text.append("    **           any number of levels; '**' alone is the top level and every subcircuit\n");
+		text.append("    [a-z] {a,b}  a character from a set / any one of the alternatives\n");
+		text.append("    Note: Quote patterns to avoid conflicts with shell globbing.\n");
+		text.append("image names (when -i is not given a file name):\n");
+		text.append("    the top level only:         <circuit>.png\n");
+		text.append("    one subcircuit drawn:       <circuit>-<subcircuit>.png, e.g. counter-adder.png for alu.adder\n");
+		text.append("    several circuits stacked:   <circuit>-circuits.png\n");
 		text.append("operands may also be attached to the flag: -tfile, -d10000\n");
 		text.append("'--' ends flag processing so operands may begin with '-'\n");
 		text.append("JVM property -Djls.toolkit=default|wayland overrides Wayland toolkit auto-selection\n");
 		text.append("JVM property -Djls.laf=metal|system|<class> selects the Swing look-and-feel (default FlatLaf light)\n");
 		text.append("exit status: 0 success, 1 runtime failure, 2 usage error\n");
 		text.append("example: jls -b -sstartup -d10000 counter.jls\n");
+		text.append("example: jls -i -circuits '**' counter.jls\n");
 		return text.toString();
 	} // end of usageText method
 
@@ -3034,6 +3199,184 @@ public class JLSStart extends JFrame implements ChangeListener {
 		Circuit circ = ed.getCircuit();
 		CircuitRenderer.of(circ).exportImage(fileName);
 	} // end of exportImage method
+
+	/**
+	 * Describe the subcircuits a user could have meant when a dotted
+	 * path names no subcircuit: those at the deepest level the path
+	 * does reach, e.g. for "group1.HalfAdder3" (with group1 present)
+	 * the subcircuits inside group1, in natural order (HalfAdder2
+	 * before HalfAdder10).
+	 *
+	 * @param top The circuit the path starts from.
+	 * @param path The path, as split by parseName, that failed to
+	 *            resolve.
+	 *
+	 * @return e.g. "subcircuits in group1: HalfAdder1, HalfAdder2",
+	 *         "top-level subcircuits: alu", or
+	 *         "group1 has no subcircuits".
+	 *
+	 * @jls.testedby jls.CliImageExportTest#circuitOptionNamingNoSubcircuitIsARuntimeError()
+	 */
+	static String subcircuitListing(Circuit top, List<String> path) {
+
+		Circuit level = top;
+		String levelPath = "";
+		for (String step : path) {
+			final Circuit next = level.getSubCircuit(step);
+			if (next == null)
+				break;
+			level = next;
+			levelPath = levelPath.isEmpty() ? step : levelPath + "." + step;
+		}
+		final List<String> subs = new ArrayList<>(level.getSubCircuitNames());
+		subs.sort(Util::naturalCompare);
+		if (subs.isEmpty()) {
+			return levelPath.isEmpty() ? "the top level has no subcircuits"
+					: levelPath + " has no subcircuits";
+		}
+		return (levelPath.isEmpty() ? "top-level subcircuits: "
+				: "subcircuits in " + levelPath + ": ")
+				+ String.join(", ", subs);
+	} // end of subcircuitListing method
+
+	/**
+	 * The message for a -circuit pattern that selects nothing: for a
+	 * plain path, the subcircuits at the deepest level it reached (see
+	 * subcircuitListing); for a glob, the top-level subcircuits and a
+	 * pointer to -list-subcircuits.
+	 *
+	 * @param file The circuit file, for the message.
+	 * @param top The top-level circuit.
+	 * @param pattern The pattern that selected nothing.
+	 *
+	 * @return the message, without the "jls: error: " prefix.
+	 */
+	static String noMatchMessage(String file, Circuit top, String pattern) {
+
+		if (SubcircuitGlob.isLiteral(pattern)) {
+			final List<String> names = parseName(pattern);
+			return file + " has no subcircuit " + pattern + "; "
+					+ subcircuitListing(top,
+							names == null ? List.of() : names);
+		}
+		return file + " has no subcircuit matching " + pattern + "; "
+				+ subcircuitListing(top, List.of())
+				+ " (run jls -list-subcircuits " + file + " to see them all)";
+	} // end of noMatchMessage method
+
+	/**
+	 * The suffix of the default image name for the circuits -i draws:
+	 * none for the top level alone, the subcircuit's own name ("-adder"
+	 * for alu.adder) when one subcircuit is drawn (however the patterns
+	 * selected it), and "-circuits" when several are stacked. Names
+	 * nested in different places can collide; -i takes a file name for
+	 * that.
+	 *
+	 * @param drawn The circuits being drawn, at least one.
+	 *
+	 * @return the suffix to put between the circuit name and ".png".
+	 */
+	static String defaultImageSuffix(List<SubcircuitSelector.Selected> drawn) {
+
+		if (drawn.size() > 1) {
+			return "-circuits";
+		}
+		final String path = drawn.get(0).path();
+		return path.isEmpty() ? ""
+				: "-" + path.substring(path.lastIndexOf('.') + 1);
+	} // end of defaultImageSuffix method
+
+	/**
+	 * Render a circuit's subcircuits as a tree, one line per subcircuit,
+	 * with the circuit itself as the root, shown as "." (how -circuit
+	 * names it), e.g.
+	 * <pre>
+	 * . (cpu)
+	 * |-- alu
+	 * |   `-- adder
+	 * `-- regs
+	 * </pre>
+	 * Siblings are in natural order (HalfAdder2 before HalfAdder10),
+	 * and a name repeated at one level is listed once, since a dotted
+	 * path can only reach the first. With a selector, a subcircuit is
+	 * listed if the selector selects it, or if it encloses one that is;
+	 * the root is always listed.
+	 *
+	 * @param top The circuit whose subcircuits to list.
+	 * @param selector The filter, or null to list every subcircuit.
+	 *
+	 * @return the lines of the tree, root first, without line ends.
+	 *
+	 * @jls.testedby jls.CliListSubcircuitsTest
+	 */
+	static List<String> subcircuitTree(Circuit top,
+			@Nullable SubcircuitSelector selector) {
+
+		final List<String> lines = new ArrayList<>();
+		lines.add(SubcircuitSelector.TOP + " (" + top.getName() + ")");
+		renderSubcircuitNodes(subcircuitNodes(top, "", selector), "", lines);
+		return lines;
+	} // end of subcircuitTree method
+
+	/**
+	 * One subcircuit in the -list-subcircuits tree, with the descendants
+	 * that survived the filter.
+	 *
+	 * @param name The subcircuit's name at its level.
+	 * @param children Its kept subcircuits, in display order.
+	 */
+	private record SubcircuitNode(String name, List<SubcircuitNode> children) {
+	}
+
+	/**
+	 * The kept subcircuits directly inside a circuit (see subcircuitTree).
+	 *
+	 * @param circ The circuit whose subcircuits to collect.
+	 * @param path The dotted path of circ, or "" for the top level.
+	 * @param selector The filter, or null to keep every subcircuit.
+	 *
+	 * @return the kept subcircuits, in natural order, each with its kept
+	 *         descendants.
+	 */
+	private static List<SubcircuitNode> subcircuitNodes(Circuit circ,
+			String path, @Nullable SubcircuitSelector selector) {
+
+		final List<String> names = SubcircuitSelector.childNames(circ);
+		final List<SubcircuitNode> nodes = new ArrayList<>();
+		for (String name : names) {
+			final Circuit sub = circ.getSubCircuit(name);
+			if (sub == null)
+				continue;
+			final String subPath = path.isEmpty() ? name : path + "." + name;
+			final List<SubcircuitNode> children =
+					subcircuitNodes(sub, subPath, selector);
+			if (selector == null || selector.selects(subPath)
+					|| !children.isEmpty()) {
+				nodes.add(new SubcircuitNode(name, children));
+			}
+		}
+		return nodes;
+	} // end of subcircuitNodes method
+
+	/**
+	 * Append the tree lines for some sibling subcircuits and their
+	 * descendants.
+	 *
+	 * @param nodes The siblings, in display order.
+	 * @param indent The prefix drawn in front of each sibling's line.
+	 * @param lines Where to append the lines.
+	 */
+	private static void renderSubcircuitNodes(List<SubcircuitNode> nodes,
+			String indent, List<String> lines) {
+
+		for (int k = 0; k < nodes.size(); k += 1) {
+			final boolean last = k == nodes.size() - 1;
+			final SubcircuitNode node = nodes.get(k);
+			lines.add(indent + (last ? "`-- " : "|-- ") + node.name());
+			renderSubcircuitNodes(node.children(),
+					indent + (last ? "    " : "|   "), lines);
+		}
+	} // end of renderSubcircuitNodes method
 
 	/**
 	 * Break compound name (a.b.c) into components.

@@ -137,6 +137,34 @@ RETIRED_YAML_KEYS = {
 COMMENT_PREFIXES = ("STATUS:", "REFUTED:", "HANDOFF:", "SUPERSEDED:",
                     "AMENDED:", "REPLAN:", "WAIVED:")
 
+# Which prefix a body edit must carry, by tier. A task narrows claims under
+# rule 9 (AMENDED:); a feature/capstone body is a living plan whose edits are
+# re-plans (rule C/D). Checked by gate_and_apply's comment gate.
+BODY_EDIT_PREFIX = {"task": "AMENDED:", "feature": "REPLAN:",
+                    "capstone": "REPLAN:"}
+
+# Absence-proof vocabulary. A body carrying zero citations is legitimate ONLY
+# when it PROVES its subject is not in the tree yet, with a real search.
+#
+# gate_and_apply.py's vacuous-evidence gate and validate_hygiene.py's H16 were
+# independent forks of this predicate with DIFFERENT accept-sets — hygiene's
+# was strictly larger — so a body H16 called fine could still be held by the
+# gate. This module's header says never fork it; this is the de-fork. One
+# definition, both callers.
+ABSENCE_SEARCH = ("git grep", "ls-tree", "ls-files", "grep -r", "find .")
+ABSENCE_PROOF = ("no match", "no matches", "exit=1", "exit code 1",
+                 "returns nothing", "no output", "zero hits", "absent",
+                 "no results", "not found", "0 hits", "0 results",
+                 "does not exist")
+
+
+def proves_absence(body):
+    """True if `body` demonstrates by a real search that its subject is absent
+    from the tree — the only justification for carrying zero citations."""
+    low = (body or "").lower()
+    return (any(s in low for s in ABSENCE_SEARCH)
+            and any(p in low for p in ABSENCE_PROOF))
+
 YAML_BLOCK = re.compile(r"```ya?ml\s*\n(.*?)```", re.S)
 HEADING = re.compile(r"^#{1,4}\s*(.+?)\s*$", re.M)
 MERMAID_BLOCK = re.compile(r"```mermaid\s*\n(.*?)```", re.S)

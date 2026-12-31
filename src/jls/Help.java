@@ -229,7 +229,7 @@ public final class Help {
 		private static final long serialVersionUID = 1L;
 
 		/** The kit's stylesheet: Swing's defaults plus styleRules. */
-		private final StyleSheet sheet = new StyleSheet();
+		private StyleSheet sheet = new StyleSheet();
 
 		/**
 		 * Create a kit for a body text size.
@@ -240,6 +240,26 @@ public final class Help {
 
 			sheet.addStyleSheet(super.getStyleSheet());
 			setFontSize(pt);
+		}
+
+		/** @return a cloned kit with independent stylesheet state. */
+		@Override
+		public Object clone() {
+			final HelpKit cloned = (HelpKit) super.clone();
+			final StyleSheet clonedSheet = new StyleSheet();
+			clonedSheet.addStyleSheet(cloned.superGetStyleSheet());
+			clonedSheet.addStyleSheet(this.sheet);
+			cloned.sheet = clonedSheet;
+			return cloned;
+		}
+
+		/**
+		 * Access the superclass stylesheet without this class's override.
+		 *
+		 * @return the superclass stylesheet.
+		 */
+		private StyleSheet superGetStyleSheet() {
+			return super.getStyleSheet();
 		}
 
 		/**

@@ -352,7 +352,14 @@ public final class HeuristicLayeredLayouter implements SchematicLayouter {
 			}
 			key.put(node.id, bary);
 		}
-		layer.sort(Comparator.comparingDouble(node -> key.get(node.id)));
+		layer.sort(Comparator.comparingDouble(node -> {
+			Double barycenter = key.get(node.id);
+			if (barycenter == null) {
+				throw new IllegalStateException(
+						"every node has a barycenter: " + node.id);
+			}
+			return barycenter;
+		}));
 	}
 
 	/**

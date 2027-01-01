@@ -54,7 +54,7 @@ if SCRIPT_DIR not in sys.path:
 
 from issue_corpus import (COMMENT_PREFIXES, HEADING, TEMPLATES, find_heading,
                           finding, findings_report, load_corpus,
-                          parse_edge_field, sig_tokens)
+                          parse_edge_field, proves_absence, sig_tokens)
 
 VALIDATOR = "hygiene"
 CHECK_VERSION = "h-v1"
@@ -103,12 +103,10 @@ FENCED = re.compile(r"```([^\n`]*)\n(.*?)```", re.S)
 NON_CODE_FENCES = {"yaml", "yml", "mermaid"}
 CMD_OUT_TOKENS = ("exit", "Error", "Exception", "FAILED", "Traceback",
                   "error:", "BUILD FAILURE", "stderr", "AssertionError")
-# H16, adapted from gate_and_apply.py's vacuous-evidence gate.
-ABSENCE_SEARCH = ("git grep", "ls-tree", "ls-files", "grep -r", "find .")
-ABSENCE_PROOF = ("no match", "no matches", "exit=1", "exit code 1",
-                 "returns nothing", "no output", "zero hits", "absent",
-                 "no results", "not found", "0 hits", "0 results",
-                 "does not exist")
+# H16's absence-proof vocabulary now lives in issue_corpus.proves_absence, so
+# this check and gate_and_apply's vacuous-evidence gate cannot drift apart
+# again. They were forks with different accept-sets: a body H16 passed could
+# still be held by the gate.
 
 
 def mask_fences(body):
@@ -711,9 +709,7 @@ def h16(ctx):
         cites += sum(1 for _ in vc.PERMALINK.finditer(body))
         if cites:
             continue
-        low = body.lower()
-        if any(s in low for s in ABSENCE_SEARCH) \
-                and any(p in low for p in ABSENCE_PROOF):
+        if proves_absence(body):
             continue
         out.append(finding(n, "H16", "warn",
                    "zero file:line citations and no absence-proving search "

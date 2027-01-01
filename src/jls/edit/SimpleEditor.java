@@ -752,6 +752,33 @@ public abstract class SimpleEditor extends JPanel {
 	} // end of quickReset method
 
 	/**
+	 * Cancel an in-flight gesture that has put uncommitted geometry into
+	 * the circuit - an element chosen from the palette or being placed,
+	 * pasted elements being placed, a half-drawn wire, or a drag in
+	 * progress - exactly as Esc or a right-click cancel would. Called
+	 * before the circuit is serialized for saving: an element waiting to
+	 * be placed is already in the circuit, so without this a save wrote
+	 * it wherever it happened to be (often stacked on another element at
+	 * the default drop point). A plain selection is left alone.
+	 *
+	 * @return true if a gesture was cancelled, false if there was none.
+	 */
+	public boolean cancelPendingEdit() {
+
+		switch (ew.currentState) {
+			case chosen:
+			case placing:
+			case moving:
+			case startwire:
+			case drawire:
+				ew.cancelGesture();
+				return true;
+			default:
+				return false;
+		}
+	} // end of cancelPendingEdit method
+
+	/**
 	 * This should be overridden in the Editor subclass.
 	 */
 	public void close() {
@@ -5426,12 +5453,25 @@ public abstract class SimpleEditor extends JPanel {
 
 								// get ready to place it
 								setState(State.chosen);
+
+								// macOS can report no pointer for a moment
+								// after the modal creation dialog closes, even
+								// with the pointer over the canvas; retry
+								// briefly so the element jumps to the pointer
+								// without waiting for the first mouse move
+								retryChosenSnap(item, CHOSEN_SNAP_RETRIES);
 							}
 							else {
 								// invert the component position to model (#74)
 								pos = viewport.toModel(pos);
 								x = pos.x;
 								y = pos.y;
+								// move the element to the pointer, as the
+								// chosen-state mouseMoved does; otherwise it
+								// stays at the drop point and keeps that
+								// offset from the pointer while placing
+								autoGrow(x,y);
+								item.setXY(x,y);
 								item.savePosition();
 
 								// add to circuit and selected set
@@ -5454,6 +5494,52 @@ public abstract class SimpleEditor extends JPanel {
 							requestFocusInWindow();
 						}
 					} // end of setup method
+
+					/** How many times {@link #retryChosenSnap} polls the pointer. */
+					private static final int CHOSEN_SNAP_RETRIES = 5;
+
+					/** Delay between {@link #retryChosenSnap} polls, in ms. */
+					private static final int CHOSEN_SNAP_DELAY_MS = 40;
+
+					/**
+					 * While a just-created element is still waiting in the
+					 * chosen state, poll {@code getMousePosition()} a few
+					 * times; as soon as the pointer is reported over the
+					 * canvas, move the element there and start placing it,
+					 * exactly as the chosen-state mouseMoved does. Stops
+					 * early if the state or selection changes (a mouse move,
+					 * a cancel, a keyboard placement).
+					 *
+					 * @param item The element being placed.
+					 * @param triesLeft Remaining polls, including this one.
+					 */
+					private void retryChosenSnap(Element item, int triesLeft) {
+
+						javax.swing.Timer timer = new javax.swing.Timer(
+								CHOSEN_SNAP_DELAY_MS, ev -> {
+							if (currentState != State.chosen
+									|| !selected.contains(item)) {
+								return;
+							}
+							Point p = getMousePosition();
+							if (p == null) {
+								if (triesLeft > 1) {
+									retryChosenSnap(item, triesLeft-1);
+								}
+								return;
+							}
+							p = viewport.toModel(p);
+							x = p.x;
+							y = p.y;
+							autoGrow(x,y);
+							item.setXY(x,y);
+							item.savePosition();
+							setState(State.placing);
+							repaint();
+						});
+						timer.setRepeats(false);
+						timer.start();
+					} // end of retryChosenSnap method
 
 					/**
 					 * Import a copy of a subcircuit.
@@ -5700,8 +5786,11 @@ public abstract class SimpleEditor extends JPanel {
 							}
 						}
 
-						// elements not yet placed are removed
-						else if (currentState == State.placing) {
+						// elements not yet placed are removed (a just-chosen
+						// element is already in the circuit, waiting for the
+						// pointer, so it goes too)
+						else if (currentState == State.placing
+								|| currentState == State.chosen) {
 							for (Element el : selected) {
 								el.remove(circuit);
 							}
